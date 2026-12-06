@@ -74,8 +74,12 @@ func (r *Relay) Start() error {
 		}
 	}()
 
+	var wg sync.WaitGroup
+
 	// Mac -> Phone (Tunnel -> USB)
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		// Large enough for any MTU the config can ask for; the 2048-byte
 		// buffer silently truncated frames once MTU was raised.
 		buf := make([]byte, 65536)
@@ -119,6 +123,11 @@ func (r *Relay) Start() error {
 					r.inspectPacket(rawIP, "TO_PHONE")
 				}
 
+				// Abort before touching libusb if the relay context was canceled during shutdown/disconnect
+				if r.ctx.Err() != nil {
+					return
+				}
+
 				// Wrap in RNDIS and send
 				pkt := rndis.EncapsulatePacket(eth)
 				_, err = r.usbOut.Write(pkt)
@@ -135,12 +144,14 @@ func (r *Relay) Start() error {
 	}()
 
 	// Phone -> Mac (USB -> Tunnel)
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		// The read buffer must be able to hold a full MTU plus the utun header.
 		// It was sized at 16 KiB, which is fine today but silently truncates
 		// if the negotiated MTU ever grows.
 		buf := make([]byte, 65536)
-		var usbErrors, noDeviceErrors int
+		var usbErrors int
 		for {
 			select {
 			case <-r.ctx.Done():
@@ -149,15 +160,15 @@ func (r *Relay) Start() error {
 				n, err := r.usbIn.Read(buf)
 				if err != nil {
 					usbErrors++
-					if errors.Is(err, gousb.ErrorNoDevice) {
-						noDeviceErrors++
-						// "No device" means the cable is out. Replugging cannot
-						// revive this session yet, so surface it once instead of
-						// retrying forever without a trace.
-						if noDeviceErrors == 200 {
-							log.Warn().Str("component", "relay").
-								Msg("USB device no longer present — restart the daemon to reconnect")
+					// Exit the relay loop immediately on USB disconnect (ErrorNoDevice) or repeated
+					// read failures so daemon.go can tear down the stale utun/gousb session and
+					// allow the USB watcher to automatically reconnect when the cable is replugged.
+					if errors.Is(err, gousb.ErrorNoDevice) || errors.Is(err, gousb.ErrorOther) || usbErrors >= 2 {
+						select {
+						case errChan <- fmt.Errorf("relay: usb device disconnected: %w", err):
+						default:
 						}
+						return
 					}
 					if usbErrors <= 5 || usbErrors%100 == 0 {
 						log.Warn().Str("component", "relay").Err(err).Int("count", usbErrors).Msg("USB IN read error (retrying)")
@@ -166,7 +177,6 @@ func (r *Relay) Start() error {
 					continue
 				}
 				usbErrors = 0
-				noDeviceErrors = 0
 
 				if n == 0 {
 					continue
@@ -222,7 +232,9 @@ func (r *Relay) Start() error {
 	}()
 
 	// DHCP + KeepAlive goroutine
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		ticker := time.NewTicker(4 * time.Second)
 		defer ticker.Stop()
 
@@ -241,6 +253,9 @@ func (r *Relay) Start() error {
 			case <-r.ctx.Done():
 				return
 			case <-ticker.C:
+				if r.ctx.Err() != nil {
+					return
+				}
 				_, _ = r.usbOut.Write(dummyPkt)
 
 				// Log traffic stats every 5s
@@ -259,13 +274,19 @@ func (r *Relay) Start() error {
 
 	log.Info().Str("component", "relay").Msg("Bidirectional packet relay started")
 
+	var relayErr error
 	select {
 	case err := <-errChan:
+		relayErr = err
 		r.cancel()
-		return err
 	case <-r.ctx.Done():
-		return nil
 	}
+
+	// Close utun to unblock any pending tun.Read, then wait for all worker goroutines
+	// to exit before returning so daemon.go never closes gousb while a CGO transfer is in flight.
+	_ = r.tun.Close()
+	wg.Wait()
+	return relayErr
 }
 
 // autoDetectMAC updates phoneMAC if the received source MAC differs (Samsung MAC randomization workaround).
