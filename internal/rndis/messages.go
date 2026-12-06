@@ -147,20 +147,27 @@ func UnmarshalSetCmplt(data []byte) (uint32, uint32, error) { // returns Request
 	return binary.LittleEndian.Uint32(data[8:12]), binary.LittleEndian.Uint32(data[12:16]), nil
 }
 
-// EncapsulatePacket wraps a raw Ethernet packet with an RNDIS header.
+// EncapsulatePacket wraps a raw Ethernet packet with a standard 44-byte RNDIS data header.
 func EncapsulatePacket(packet []byte) []byte {
-	headerLen := 48 // Use 48 bytes for 8-byte alignment (44 + 4 padding)
+	// Use the standard 44-byte REMOTE_NDIS_PACKET_MSG header instead of 48 bytes.
+	// Devices negotiating PacketAlignmentFactor=0 (e.g., Samsung Galaxy Tab S10/S12 Ultra)
+	// expect no extra alignment padding and drop frames when extra zero bytes precede the payload.
+	headerLen := 44
 	totalLen := headerLen + len(packet)
 
 	b := make([]byte, totalLen)
 	binary.LittleEndian.PutUint32(b[0:4], MsgPacket)
 	binary.LittleEndian.PutUint32(b[4:8], uint32(totalLen))
-	binary.LittleEndian.PutUint32(b[8:12], 40) // DataOffset (relative to byte 8: 8 + 40 = 48)
+	// DataOffset is measured from byte 8 (the RequestID/DataOffset field start): 8 + 36 = 44.
+	// Hardcoding 40 (48-byte offset) caused PacketAlignmentFactor=0 gadgets to read 4 zero-padding
+	// bytes as the Ethernet destination MAC and silently discard all outbound packets.
+	binary.LittleEndian.PutUint32(b[8:12], 36)
 	binary.LittleEndian.PutUint32(b[12:16], uint32(len(packet)))
-	// Bytes 16-47 are reserved/optional fields (offset/length for OOB data, info, etc.)
-	// We leave them zeroed.
+	// Bytes 16-43 are reserved/optional fields (OOB data offset/length, per-packet info, etc.).
+	// They are left zeroed.
 
-	copy(b[48:], packet)
+	// Copy the Ethernet frame immediately after the 44-byte RNDIS header.
+	copy(b[44:], packet)
 	return b
 }
 
