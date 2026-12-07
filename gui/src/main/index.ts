@@ -290,6 +290,14 @@ function resourcePath(name: string): string {
     : join(__dirname, '../../resources', name)
 }
 
+// runAdminScript executes a shell script with administrator privileges via macOS osascript.
+// Calling sudo directly from a packaged Electron app fails because no TTY/askpass is attached;
+// osascript triggers the native macOS administrator password dialog instead.
+function runAdminScript(script: string, timeout = 30_000): Promise<{ stdout: string; stderr: string }> {
+  const escaped = script.replace(/\\/g, "\\\\").replace(/"/g, "\\\"")
+  return execFileAsync("/usr/bin/osascript", ["-e", `do shell script "${escaped}" with administrator privileges`], { timeout })
+}
+
 async function installAndBootstrapDaemon(): Promise<void> {
   const binaryRes = resourcePath('bettertether')
   const uninstallRes = resourcePath('bettertether-uninstall')
@@ -331,7 +339,7 @@ chown root:wheel ${PLIST_PATH}
 /bin/launchctl kickstart -k system/${PLIST_LABEL}`
 
   try {
-    await execFileAsync('sudo', ['/bin/sh', '-c', script], { timeout: 30_000 })
+    await runAdminScript(script, 30_000)
     console.log('[install] daemon installed and bootstrapped')
   } catch (e) {
     console.error('[install] installation/bootstrap failed:', e)
@@ -358,7 +366,7 @@ async function toggleDaemon(start: boolean, window: BrowserWindow | null) {
   } else {
     const stopCmd = `/bin/launchctl bootout system ${PLIST_PATH}`
     try {
-      await execFileAsync('sudo', ['/bin/sh', '-c', stopCmd], { timeout: 30_000 })
+      await runAdminScript(stopCmd, 30_000)
     } catch (e) {
       console.error('[daemon] stop failed:', e)
     }
